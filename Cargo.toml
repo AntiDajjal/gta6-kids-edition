@@ -1,0 +1,33 @@
+[package]
+name = "gta6-kids-edition"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "GTA VI Kids Edition (Under-18 Fursuit Mode) — Single-DLL pure-backend mod that turns Lucia, Jason, every NPC, and every cutscene character into Chase (Fox) & Apex (Lioness) fursuits before rendering."
+repository = "https://github.com/AntiDajjal/gta6-kids-edition"
+
+[lib]
+name = "GTA6KidsEdition"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
