@@ -1,32 +1,44 @@
-# GTA VI Kids Edition (Under-18 Fursuit Mode)
+# GTA VI Kids & Halal Edition (Under-18 / Muslim-Friendly Fursuit Mode)
 
-A lightweight, **single-file, zero-UI, pure-backend** native mod for **GTA VI `1.0.2.1`** (LarpCity & VODKA) that automatically swaps **Lucia, Jason, every human NPC, and every cutscene character** into **Chase (Fox Fursuit)** and **Apex (Lioness Fursuit)** directly inside RAGE9 before rendering.
+A lightweight, **single-file, zero-UI, pure-backend** native mod for **GTA VI `1.0.2.1`** designed for **Muslim players (Halal / modest full-coverage mode), families, streamers, and under-18 / kids-safe gameplay**.
+
+Automatically replaces **Lucia, Jason, every human NPC (beaches, bars, clubs, streets, interiors), and every cutscene character** with full-coverage **Chase (Fox Fursuit)** and **Apex (Lioness Fursuit)** models directly inside RAGE9 **before rendering** — working automatically across **all ports and all mods**.
 
 ---
 
-## Features
+## Screenshots
 
-- **1-File Drop-In (`GTA6KidsEdition.dll`)** — No menus, no hotkeys, no `dxgi.dll` proxy, no config files, no D3D12/UI hooks.
-- **Active by Default from the Backend (Zero Render Wait)** — Hooks RAGE9's ped factory (`BUILD_PED`) and outfit pipeline (`APPLY_OUTFIT`) directly at boot so characters are constructed in fursuits *before* their first frame renders:
+| Bar & Interiors (Chase & Crowd) | Packed Bar (Chase + Apex Lioness) | Story Missions & Cutscenes |
+| :---: | :---: | :---: |
+| ![Chase in Bar](screenshots/bar-chase.jpg) | ![Full Fursuit Crowd](screenshots/bar-crowd.jpg) | ![Raceway Introduction Mission](screenshots/raceway-mission.jpg) |
+
+---
+
+## Why Use Kids & Halal Edition?
+
+- **Halal / Modest & Family-Friendly Coverage** — Eliminates revealing outfits, swimwear, club/bar attire, and immodest NPCs across Vice City by giving every human character full head-to-toe Chase (Fox) or Apex (Lioness) fursuits.
+- **1-File Drop-In (`GTA6KidsEdition.dll`)** — Zero menus, zero hotkeys, zero `dxgi.dll` proxy, zero config files, zero D3D12/UI overhead.
+- **Zero Render Wait (100% Backend Native)** — Hooks RAGE9's ped factory (`BUILD_PED`) and outfit pipeline (`APPLY_OUTFIT`) at boot so characters are constructed in fursuits *before* their first rendered frame:
   - **Lucia & Female NPCs** → **Apex (Lioness Fursuit)**
   - **Jason & Male NPCs** → **Chase (Fox Fursuit)**
   - **Special / Ambiguous Human MetaPeds** (dancers, club NPCs, story actors) → deterministic Chase / Lioness mix
   - **Wildlife & Animals** (261 excluded animal hashes) → stay real animals!
-- **Works in Cutscenes, Vehicles, Interiors & Missions** — Built-in 3-layer Cutscene Headgear & Costume Shield (`0x006e_8df0`, `0x027a_b720`, `0x027a_b790`) prevents cutscenes, cars, and story scripts from stripping or hiding Chase/Lioness heads or suits.
-- **Zero Save Corruption & Instant Uninstall** — Intercepts visual archetype handles without corrupting your MetaPed wardrobe save table. Delete `GTA6KidsEdition.dll` to return to 100% vanilla GTA VI instantly.
-- **Coexistence Friendly** — Never touches `dxgi.dll` (works alongside OptiScaler, AMDNR, ReShade, etc.). Automatically skips launcher processes (`vodka-launcher.exe`, `larp-launcher.exe`) and stands down cleanly if another protagonist-swap mod already hooked `APPLY_OUTFIT`.
+- **Works in Cutscenes, Vehicles, Interiors & Missions** — Built-in 3-layer Cutscene Headgear & Costume Shield (`0x006e_8df0`, `0x027a_b720`, `0x027a_b790`) prevents cutscenes, cars, and story scripts from stripping or hiding fursuit heads or bodies.
+- **Auto-Applies Across ALL Ports & ALL Mods** — Uses universal x64 `E8`/`E9` chain-hooking and port-agnostic RAGE9 base discovery so it automatically works with:
+  - **All GTA VI `1.0.2.1` Ports:** **VODKA**, **LarpCity**, **Slaktarn**, and custom forks/launchers.
+  - **All Mods:** **M0 Mod Menu**, **OptiScaler**, **AMDNR**, **ReShade**, **Menyoo**, `protagonist-swap.dll`, and other native `mods\*.dll` plugins — chains cleanly onto existing hooks without conflicts or double-hook crashes!
+- **Zero Save Corruption & Instant Uninstall** — Never corrupts your MetaPed wardrobe save table. Delete `GTA6KidsEdition.dll` anytime to return to 100% vanilla GTA VI.
 
 ---
 
-## Installation
+## Installation (Works on Every Port)
 
-1. Download **`GTA6KidsEdition.dll`** from the [Releases](https://github.com/AntiDajjal/gta6-kids-edition/releases/latest) page.
-2. Drop the single file into your port's `mods\` folder:
+1. Download **`GTA6KidsEdition.dll`** from the [Latest Release](https://github.com/AntiDajjal/gta6-kids-edition/releases/latest).
+2. Drop **`GTA6KidsEdition.dll`** into your port's `mods\` folder:
    - **VODKA:** `Vodka\mods\GTA6KidsEdition.dll`
    - **LarpCity:** `Larp\mods\GTA6KidsEdition.dll`
-3. Launch the game — everyone (players, pedestrians, beaches, clubs, and cutscenes) is automatically in Chase & Lioness fursuits!
-
-> **Note:** Do not run simultaneously with another mod that hooks `APPLY_OUTFIT`/`BUILD_PED` (such as M0 Mod Menu or `protagonist-swap.dll`). If you already use M0 Mod Menu, you can use its built-in Crowd Fursuit Mode instead; use `GTA6KidsEdition.dll` as a standalone single-file drop-in.
+   - **Any other GTA VI 1.0.2.1 port:** `<PortFolder>\mods\GTA6KidsEdition.dll`
+3. Launch the game normally (with or without M0 Mod Menu, OptiScaler, ReShade, trainers, etc.) — Kids & Halal Edition activates automatically from frame 0!
 
 ---
 

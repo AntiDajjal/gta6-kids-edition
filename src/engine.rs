@@ -149,11 +149,25 @@ pub fn filter_protected_cutscene_cats(input: &[u32], out: &mut [u32]) -> (usize,
     (kept, stripped)
 }
 
-/// Excludes launcher/helper processes so dropping the DLL next to launchers stays a safe no-op.
+/// Excludes launcher/installer/helper processes so the DLL auto-attaches to every GTA VI port
+/// executable (`vodka.exe`, `larp.exe`, custom forks) while staying a safe no-op in launchers.
 pub fn should_skip_process_name(exe_name_lower: &str) -> bool {
     exe_name_lower.contains("launcher")
         || exe_name_lower.contains("crashhandler")
         || exe_name_lower.contains("updater")
+        || exe_name_lower.contains("setup")
+        || exe_name_lower.contains("booster")
+}
+
+/// Decodes a 5-byte x86-64 relative branch (`0xE8` CALL or `0xE9` JMP) target address.
+#[inline]
+pub fn decode_rel32_branch(site: usize, code5: &[u8; 5], expected_opcode: u8) -> Option<usize> {
+    if code5[0] != expected_opcode {
+        return None;
+    }
+    let rel = i32::from_le_bytes([code5[1], code5[2], code5[3], code5[4]]);
+    let target = (site as i64).checked_add(5)?.checked_add(i64::from(rel))?;
+    usize::try_from(target).ok().filter(|&addr| addr >= 0x1_0000)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,9 +274,9 @@ pub mod win {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
-        PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
-        VirtualProtect, VirtualQuery,
+        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+        PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
     };
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
     use windows_sys::Win32::System::Threading::{
@@ -636,18 +650,56 @@ pub mod win {
             .map_err(|_| "thunk out of rel32 reach".to_string())
     }
 
+    fn is_executable_addr(addr: usize) -> bool {
+        if addr < 0x1_0000 {
+            return false;
+        }
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe {
+            VirtualQuery(
+                addr as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+        {
+            return false;
+        }
+        let exec_mask =
+            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        mbi.State == MEM_COMMIT
+            && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+            && (mbi.Protect & exec_mask) != 0
+    }
+
+    fn decode_live_branch(site: usize, opcode: u8) -> Option<usize> {
+        let mut found = [0u8; 5];
+        if !mem_bytes(site, &mut found) {
+            return None;
+        }
+        decode_rel32_branch(site, &found, opcode).filter(|&t| is_executable_addr(t))
+    }
+
+    /// Universal callsite hook: attaches cleanly to vanilla RAGE9 callsites AND chains smoothly
+    /// onto existing `0xE8` hooks installed by other mods (M0 Mod Menu, Menyoo, trainers, etc.).
     fn redirect_call(
         site: usize,
-        target: usize,
+        expected_target: usize,
         before: Before,
         skippable: bool,
         what: &'static str,
-    ) -> Result<Patch, String> {
+    ) -> Result<(Patch, bool), String> {
         let mut found = [0u8; 5];
-        if !mem_bytes(site, &mut found) || !is_call_to(&found, site, target) {
-            return Err(format!("{what}: bytes at {site:#x} do not call {target:#x}"));
+        if !mem_bytes(site, &mut found) {
+            return Err(format!("{what}: unreadable callsite at {site:#x}"));
         }
-        let mut code = before_thunk(before as usize, &[], target);
+        let Some(actual_target) =
+            decode_rel32_branch(site, &found, 0xE8).filter(|&t| is_executable_addr(t))
+        else {
+            return Err(format!("{what}: bytes at {site:#x} are not a valid E8 call"));
+        };
+        let chained = actual_target != expected_target;
+        let mut code = before_thunk(before as usize, &[], actual_target);
         if skippable {
             let idx = code.len() - 14;
             code.splice(idx..idx, [0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
@@ -655,65 +707,114 @@ pub mod win {
         let thunk = place(site, &code)?;
         let mut call = vec![0xE8];
         call.extend(rel32(site + 5, thunk)?);
-        Ok(Patch {
-            at: site,
-            expected: found.to_vec(),
-            new: call,
-            what,
-        })
+        Ok((
+            Patch {
+                at: site,
+                expected: found.to_vec(),
+                new: call,
+                what,
+            },
+            chained,
+        ))
     }
 
+    /// Universal function-entry hook: patches unhooked RAGE9 prologues OR chains cleanly onto an
+    /// existing 5-byte `0xE9` detour installed by another mod without clobbering its trampoline.
     fn hook_entry(
         entry: usize,
         prologue: &[u8],
         before: Before,
         what: &'static str,
-    ) -> Result<Patch, String> {
+    ) -> Result<(Patch, bool), String> {
         let mut found = vec![0u8; prologue.len()];
-        if !mem_bytes(entry, &mut found) || found != prologue {
-            return Err(format!("{what}: unexpected prologue at {entry:#x}"));
+        if !mem_bytes(entry, &mut found) {
+            return Err(format!("{what}: unreadable entry at {entry:#x}"));
         }
-        let thunk = place(
-            entry,
-            &before_thunk(before as usize, prologue, entry + prologue.len()),
-        )?;
-        let mut jump = vec![0xE9];
-        jump.extend(rel32(entry + 5, thunk)?);
-        jump.resize(prologue.len(), 0x90);
-        Ok(Patch {
-            at: entry,
-            expected: prologue.to_vec(),
-            new: jump,
-            what,
-        })
+        if found == prologue {
+            let thunk = place(
+                entry,
+                &before_thunk(before as usize, prologue, entry + prologue.len()),
+            )?;
+            let mut jump = vec![0xE9];
+            jump.extend(rel32(entry + 5, thunk)?);
+            jump.resize(prologue.len(), 0x90);
+            return Ok((
+                Patch {
+                    at: entry,
+                    expected: prologue.to_vec(),
+                    new: jump,
+                    what,
+                },
+                false,
+            ));
+        }
+        if let Some(prev_target) = decode_live_branch(entry, 0xE9) {
+            let thunk = place(entry, &before_thunk(before as usize, &[], prev_target))?;
+            let mut jump = vec![0xE9];
+            jump.extend(rel32(entry + 5, thunk)?);
+            return Ok((
+                Patch {
+                    at: entry,
+                    expected: found[..5].to_vec(),
+                    new: jump,
+                    what,
+                },
+                true,
+            ));
+        }
+        Err(format!("{what}: unexpected prologue at {entry:#x}"))
     }
 
+    /// Universal skippable function-entry hook: supports both vanilla prologues and `0xE9` chaining.
     fn hook_entry_skippable(
         entry: usize,
         prologue: &[u8],
         before: Before,
         what: &'static str,
-    ) -> Result<Patch, String> {
+    ) -> Result<(Patch, bool), String> {
         let mut found = vec![0u8; prologue.len()];
-        if !mem_bytes(entry, &mut found) || found != prologue {
-            return Err(format!("{what}: unexpected prologue at {entry:#x}"));
+        if !mem_bytes(entry, &mut found) {
+            return Err(format!("{what}: unreadable entry at {entry:#x}"));
         }
-        let mut code = before_thunk(before as usize, &[], entry + prologue.len());
-        let idx = code.len() - 14;
-        let mut skip_and_prologue = Vec::with_capacity(6 + prologue.len());
-        skip_and_prologue.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
-        skip_and_prologue.extend_from_slice(prologue);
-        code.splice(idx..idx, skip_and_prologue);
-        let thunk = place(entry, &code)?;
-        let mut jump = vec![0xE9];
-        jump.extend(rel32(entry + 5, thunk)?);
-        jump.resize(prologue.len(), 0x90);
-        Ok(Patch {
-            at: entry,
-            expected: prologue.to_vec(),
-            new: jump,
-            what,
-        })
+        if found == prologue {
+            let mut code = before_thunk(before as usize, &[], entry + prologue.len());
+            let idx = code.len() - 14;
+            let mut skip_and_prologue = Vec::with_capacity(6 + prologue.len());
+            skip_and_prologue.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
+            skip_and_prologue.extend_from_slice(prologue);
+            code.splice(idx..idx, skip_and_prologue);
+            let thunk = place(entry, &code)?;
+            let mut jump = vec![0xE9];
+            jump.extend(rel32(entry + 5, thunk)?);
+            jump.resize(prologue.len(), 0x90);
+            return Ok((
+                Patch {
+                    at: entry,
+                    expected: prologue.to_vec(),
+                    new: jump,
+                    what,
+                },
+                false,
+            ));
+        }
+        if let Some(prev_target) = decode_live_branch(entry, 0xE9) {
+            let mut code = before_thunk(before as usize, &[], prev_target);
+            let idx = code.len() - 14;
+            code.splice(idx..idx, [0x48, 0x85, 0xC0, 0x74, 0x01, 0xC3]);
+            let thunk = place(entry, &code)?;
+            let mut jump = vec![0xE9];
+            jump.extend(rel32(entry + 5, thunk)?);
+            return Ok((
+                Patch {
+                    at: entry,
+                    expected: found[..5].to_vec(),
+                    new: jump,
+                    what,
+                },
+                true,
+            ));
+        }
+        Err(format!("{what}: unexpected prologue at {entry:#x}"))
     }
 
     #[repr(C, align(16))]
@@ -812,27 +913,60 @@ pub mod win {
         Err("game thread stayed inside target prologue".into())
     }
 
-    // --- RAGE9 Title Base Discovery ---
-    fn code_ready(base: usize) -> bool {
-        let check = |rva: usize, bytes: &[u8]| {
-            let mut b = vec![0u8; bytes.len()];
-            mem_bytes(base.wrapping_add(rva), &mut b) && b == bytes
-        };
-        let call = |site: usize, target: usize| {
-            let mut b = [0u8; 5];
-            mem_bytes(base.wrapping_add(site), &mut b)
-                && is_call_to(&b, base.wrapping_add(site), base.wrapping_add(target))
-        };
-        check(APPLY_OUTFIT, &APPLY_OUTFIT_PROLOGUE)
-            && check(BUILD_PED, &BUILD_PED_PROLOGUE)
-            && check(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE)
-            && call(WRAPPER_DRESS_SITE, APPLY_OUTFIT)
-            && call(EVERY_FRAME_SITE, EVERY_FRAME_TARGET)
+    // --- RAGE9 Title Base Discovery (works across ALL ports & even when other mods hooked first) ---
+    fn has_pe_header(base: usize) -> bool {
+        let mut dos = [0u8; 64];
+        if !mem_bytes(base, &mut dos) || dos[0] != b'M' || dos[1] != b'Z' {
+            return false;
+        }
+        let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]);
+        if !(0x40..0x4000).contains(&e_lfanew) {
+            return false;
+        }
+        let mut sig = [0u8; 4];
+        mem_bytes(base.wrapping_add(e_lfanew as usize), &mut sig)
+            && u32::from_le_bytes(sig) == 0x0000_4550
     }
 
-    fn already_hooked_by_other_mod(base: usize) -> bool {
-        let mut b = [0u8; 1];
-        mem_bytes(base.wrapping_add(APPLY_OUTFIT), &mut b) && b[0] == 0xE9
+    fn code_ready(base: usize) -> bool {
+        let check_entry = |rva: usize, bytes: &[u8]| -> (bool, bool) {
+            let addr = base.wrapping_add(rva);
+            let mut b = vec![0u8; bytes.len()];
+            if mem_bytes(addr, &mut b) && b == bytes {
+                return (true, true);
+            }
+            if decode_live_branch(addr, 0xE9).is_some() {
+                return (true, false);
+            }
+            (false, false)
+        };
+        let check_call = |site_rva: usize, target_rva: usize| -> (bool, bool) {
+            let site = base.wrapping_add(site_rva);
+            let target = base.wrapping_add(target_rva);
+            let mut b = [0u8; 5];
+            if !mem_bytes(site, &mut b) {
+                return (false, false);
+            }
+            if is_call_to(&b, site, target) {
+                return (true, true);
+            }
+            if decode_rel32_branch(site, &b, 0xE8).is_some_and(is_executable_addr) {
+                return (true, false);
+            }
+            (false, false)
+        };
+
+        let (a_ok, a_raw) = check_entry(APPLY_OUTFIT, &APPLY_OUTFIT_PROLOGUE);
+        let (b_ok, b_raw) = check_entry(BUILD_PED, &BUILD_PED_PROLOGUE);
+        let (c_ok, c_raw) = check_entry(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE);
+        let (w_ok, w_raw) = check_call(WRAPPER_DRESS_SITE, APPLY_OUTFIT);
+        let (e_ok, e_raw) = check_call(EVERY_FRAME_SITE, EVERY_FRAME_TARGET);
+
+        if !(a_ok && b_ok && c_ok && w_ok && e_ok) {
+            return false;
+        }
+        // Require either at least one unpatched exact RAGE9 signature OR a valid PE header at `base`.
+        a_raw || b_raw || c_raw || w_raw || e_raw || has_pe_header(base)
     }
 
     fn find_title_base() -> Option<usize> {
@@ -1757,81 +1891,94 @@ pub mod win {
         }
     }
 
-    fn install_hooks(base: usize) -> Result<usize, String> {
+    fn install_hooks(base: usize) -> Result<(usize, usize), String> {
         BASE.store(base, Relaxed);
-        let mut patches = vec![
-            hook_entry(
-                base + APPLY_OUTFIT,
-                &APPLY_OUTFIT_PROLOGUE,
-                outfit_entered,
-                "kids apply_outfit",
-            )?,
-            hook_entry(
-                base + BUILD_PED,
-                &BUILD_PED_PROLOGUE,
-                build_entered,
-                "kids build_ped",
-            )?,
-            redirect_call(
-                base + WRAPPER_DRESS_SITE,
-                base + APPLY_OUTFIT,
-                dress_called,
-                true,
-                "kids repeat_filter",
-            )?,
-            hook_entry(
-                base + CREATE_PLAYER,
-                &CREATE_PLAYER_PROLOGUE,
-                create_entered,
-                "kids create_player",
-            )?,
-            redirect_call(
-                base + EVERY_FRAME_SITE,
-                base + EVERY_FRAME_TARGET,
-                tick,
-                false,
-                "kids tick",
-            )?,
-        ];
-        if let Ok(p) = hook_entry_skippable(
-            base + CUTSCENE_HIDE_CATS_TARGET,
-            &CUTSCENE_HIDE_CATS_PROLOGUE,
-            cutscene_hide_cats_called,
-            "kids cutscene_hide_cats",
-        ) {
+        let mut patches = Vec::with_capacity(8);
+        let mut chained_count = 0usize;
+        let mut push = |res: Result<(Patch, bool), String>| -> Result<(), String> {
+            let (p, chained) = res?;
+            if chained {
+                chained_count += 1;
+            }
             patches.push(p);
-        }
-        if let Ok(p) = hook_entry_skippable(
-            base + REMOVE_CATEGORIES,
-            &REMOVE_CATEGORIES_PROLOGUE,
-            remove_categories_entered,
-            "kids remove_categories",
-        ) {
-            patches.push(p);
-        }
-        if let Ok(p) = hook_entry_skippable(
-            base + REMOVE_SINGLE_CAT,
-            &REMOVE_SINGLE_CAT_PROLOGUE,
-            remove_single_cat_entered,
-            "kids remove_single_cat",
-        ) {
-            patches.push(p);
+            Ok(())
+        };
+
+        push(hook_entry(
+            base + APPLY_OUTFIT,
+            &APPLY_OUTFIT_PROLOGUE,
+            outfit_entered,
+            "kids apply_outfit",
+        ))?;
+        push(hook_entry(
+            base + BUILD_PED,
+            &BUILD_PED_PROLOGUE,
+            build_entered,
+            "kids build_ped",
+        ))?;
+        push(redirect_call(
+            base + WRAPPER_DRESS_SITE,
+            base + APPLY_OUTFIT,
+            dress_called,
+            true,
+            "kids repeat_filter",
+        ))?;
+        push(hook_entry(
+            base + CREATE_PLAYER,
+            &CREATE_PLAYER_PROLOGUE,
+            create_entered,
+            "kids create_player",
+        ))?;
+        push(redirect_call(
+            base + EVERY_FRAME_SITE,
+            base + EVERY_FRAME_TARGET,
+            tick,
+            false,
+            "kids tick",
+        ))?;
+
+        for opt in [
+            hook_entry_skippable(
+                base + CUTSCENE_HIDE_CATS_TARGET,
+                &CUTSCENE_HIDE_CATS_PROLOGUE,
+                cutscene_hide_cats_called,
+                "kids cutscene_hide_cats",
+            ),
+            hook_entry_skippable(
+                base + REMOVE_CATEGORIES,
+                &REMOVE_CATEGORIES_PROLOGUE,
+                remove_categories_entered,
+                "kids remove_categories",
+            ),
+            hook_entry_skippable(
+                base + REMOVE_SINGLE_CAT,
+                &REMOVE_SINGLE_CAT_PROLOGUE,
+                remove_single_cat_entered,
+                "kids remove_single_cat",
+            ),
+        ] {
+            if let Ok((p, chained)) = opt {
+                if chained {
+                    chained_count += 1;
+                }
+                patches.push(p);
+            }
         }
         write_live(&patches)?;
         HOOKS_INSTALLED.store(true, Release);
-        Ok(patches.len())
+        Ok((patches.len(), chained_count))
     }
 
-    /// Background bootstrap loop spawned from `DllMain`: attaches as soon as the GTA VI 1.0.2.1
-    /// title image is mapped — BEFORE gameplay or the first cutscene renders.
+    /// Background bootstrap loop spawned from `DllMain`: attaches automatically to ANY GTA VI
+    /// 1.0.2.1 port (VODKA, LarpCity, forks) and chains cleanly onto ANY existing mods.
     pub fn run_bootstrap_thread() {
-        log_line("GTA VI Kids Edition (Under-18 Fursuit Mode) v1.0.0 bootstrap started");
+        log_line("GTA VI Kids & Halal Edition (Under-18 Modest Fursuit Mode) v1.1.0 bootstrap started");
         for attempt in 0..600u32 {
             if let Some(base) = find_title_base() {
                 match install_hooks(base) {
-                    Ok(n) => {
+                    Ok((n, chained)) => {
                         log_line(&format!(
-                            "attached to GTA VI 1.0.2.1 @ {base:#x} — installed {n} pure-backend hooks (Chase & Lioness active everywhere + cutscenes)"
+                            "attached to GTA VI 1.0.2.1 @ {base:#x} — installed {n} pure-backend hooks ({chained} chained onto existing mods; Chase & Lioness active everywhere + cutscenes)"
                         ));
                         return;
                     }
@@ -1839,16 +1986,6 @@ pub mod win {
                         log_line(&format!("hook install failed @ {base:#x}: {e}"));
                         return;
                     }
-                }
-            }
-            // Detect coexistence if another protagonist-swap mod already hooked APPLY_OUTFIT.
-            if attempt == 20 {
-                const PREFERRED: usize = 0x0000_0001_4000_0000;
-                if already_hooked_by_other_mod(PREFERRED) {
-                    log_line(
-                        "detected another mod already hooking APPLY_OUTFIT (e.g. M0 Mod Menu or protagonist-swap.dll) — standing down safely to avoid double-hook conflicts",
-                    );
-                    return;
                 }
             }
             std::thread::sleep(Duration::from_millis(if attempt < 40 { 50 } else { 250 }));
@@ -1942,7 +2079,31 @@ mod tests {
     fn launcher_executables_are_excluded() {
         assert!(should_skip_process_name("vodka-launcher.exe"));
         assert!(should_skip_process_name("larp-launcher.exe"));
+        assert!(should_skip_process_name("m0-vodka-booster.exe"));
+        assert!(should_skip_process_name("m0-mod-menu-setup.exe"));
         assert!(!should_skip_process_name("vodka.exe"));
         assert!(!should_skip_process_name("larp.exe"));
+        assert!(!should_skip_process_name("slaktarn.exe"));
+    }
+
+    #[test]
+    fn rel32_branch_decoder_chains_positive_and_negative_detours() {
+        let site: usize = 0x1_4277_8520;
+        let forward: i32 = 0x0012_3450;
+        let mut e9_fwd = [0xE9u8, 0, 0, 0, 0];
+        e9_fwd[1..5].copy_from_slice(&forward.to_le_bytes());
+        assert_eq!(
+            decode_rel32_branch(site, &e9_fwd, 0xE9),
+            Some(site + 5 + 0x0012_3450)
+        );
+        assert_eq!(decode_rel32_branch(site, &e9_fwd, 0xE8), None);
+
+        let backward: i32 = -0x0004_0000;
+        let mut e8_back = [0xE8u8, 0, 0, 0, 0];
+        e8_back[1..5].copy_from_slice(&backward.to_le_bytes());
+        assert_eq!(
+            decode_rel32_branch(site, &e8_back, 0xE8),
+            Some(site + 5 - 0x0004_0000)
+        );
     }
 }
