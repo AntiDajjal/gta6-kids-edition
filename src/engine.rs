@@ -339,8 +339,33 @@ pub mod win {
     const OUTFIT_RECORD_LOD_OFF: usize = 0x39;
     const DRESS: usize = 0x019e_4e60;
     const GET_PED_METAPED_DATA: usize = 0x00fe_83b0;
+    const GET_PED_METAPED_COMP: usize = 0x050a_16e0;
     const GET_METAPED_TYPE: usize = 0x0279_9490;
     const IS_PED_DEAD: usize = 0x04e3_fa30;
+    const METAPED_LOOKUP_ITEM: usize = 0x0006_5fb0;
+    const METAPED_VALIDATE_ITEM_VAR: usize = 0x03e4_7940;
+    const BUILD_METAPED_ITEM_HANDLE_12B: usize = 0x01a6_7930;
+    const METAPED_SET_HANDLE_LOD_MASK: usize = 0x0399_7e50;
+    const METAPED_DEFAULT_VAR_HASH: u32 = 0x44e2_1c90;
+
+    /// Street clothes stripped cleanly after modular fursuit fallback commits.
+    const STRIP_CLOTHES_CATS: [u32; 15] = [
+        0x1b3e_549c, // CAT_SHIRTS
+        0xb717_4333, // CAT_TSHIRTS
+        0x3f50_f104, // CAT_TANKTOPS
+        0x690f_fee0, // CAT_SWEATSHIRTS
+        0xb82d_0dba, // CAT_JACKETS
+        0x70d4_be6a, // CAT_HOODIES
+        0x485e_e834, // CAT_VESTS
+        0xe067_789f, // CAT_DRESS
+        0x1d4c_528a, // CAT_PANTS
+        0x9173_11a8, // CAT_SHORTS
+        0xa0e3_ab7f, // CAT_SKIRTS
+        0x9925_c067, // CAT_HATS
+        0xd49a_5421, // CAT_SHADES
+        0xa997_270c, // CAT_UNDERWEAR_BRA
+        0x864b_03ae, // CAT_HAIR
+    ];
 
     #[repr(C, align(16))]
     struct Sixteen([u8; 16]);
@@ -397,10 +422,47 @@ pub mod win {
     // Pre-classified map of `model_hash64 -> Option<SuitChoice>` populated on the main thread
     // so `BUILD_PED` on worker threads is 100% read-only with zero game-function calls!
     static MODEL_CLASS_MAP: OnceLock<RwLock<HashMap<u64, Option<SuitChoice>>>> = OnceLock::new();
+    /// Models proven compatible with `FURVERTS_KEY` `DRESS()` (always includes Lucia & Jason),
+    /// so `BUILD_PED` never passes an incompatible archetype handle to an NPC model that needs
+    /// the modular wardrobe fallback instead!
+    static DRESS_OK_MODELS: OnceLock<RwLock<HashSet<u64>>> = OnceLock::new();
     static MODEL_MAP_SEEDED: AtomicBool = AtomicBool::new(false);
     static INITIAL_SWEEP_DONE: AtomicBool = AtomicBool::new(false);
+    static LAST_DRESSED_PLAYER_PED: AtomicU64 = AtomicU64::new(0);
+    static IN_OWN_STRIP: AtomicBool = AtomicBool::new(false);
     static SWEPT_PEDS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
     static REPEAT_GUARD: Mutex<RepeatGuard> = Mutex::new(RepeatGuard::new());
+
+    fn dress_ok_models() -> &'static RwLock<HashSet<u64>> {
+        DRESS_OK_MODELS.get_or_init(|| {
+            let mut s = HashSet::with_capacity(256);
+            s.insert(LUCIA_KEY);
+            s.insert(JASON_KEY);
+            RwLock::new(s)
+        })
+    }
+
+    #[inline]
+    fn is_dress_ok_model(model_h64: u64) -> bool {
+        if model_h64 == LUCIA_KEY || model_h64 == JASON_KEY {
+            return true;
+        }
+        dress_ok_models()
+            .try_read()
+            .map(|s| s.contains(&model_h64))
+            .unwrap_or(false)
+    }
+
+    fn note_dress_ok_model(model_h64: u64) {
+        if model_h64 != 0
+            && model_h64 != LUCIA_KEY
+            && model_h64 != JASON_KEY
+            && let Ok(mut s) = dress_ok_models().try_write()
+            && s.len() < 4096
+        {
+            s.insert(model_h64);
+        }
+    }
 
     struct SuitStreamSlot {
         req: Option<Box<StreamReq24>>,
@@ -1021,13 +1083,29 @@ pub mod win {
             let readable = mbi.State == MEM_COMMIT
                 && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
                 && mbi.Protect != 0;
-            if readable && abase >= 0x1_0000 && abase != main_mod && abase != last_alloc {
-                last_alloc = abase;
-                if (abase & 0xFFFF) == 0
-                    && (mbi.Type == MEM_IMAGE || mbi.RegionSize >= 16 * 1024 * 1024)
-                    && code_ready(abase)
+            if readable {
+                // VODKA & Larp map `game_scarlett_master.exe` via `VirtualAlloc` (`MEM_PRIVATE`)
+                // at relocated addresses like `0x7ffbc7ae0000`, where the first region is only the
+                // 4 KB PE header (`RegionSize == 0x1000`). Check `has_pe_header` FIRST so we never
+                // skip relocated `MEM_PRIVATE` title images!
+                if rbase >= 0x1_0000
+                    && rbase != main_mod
+                    && (rbase & 0xFFFF) == 0
+                    && has_pe_header(rbase)
+                    && code_ready(rbase)
                 {
-                    return Some(abase);
+                    return Some(rbase);
+                }
+                if abase >= 0x1_0000 && abase != main_mod && abase != last_alloc {
+                    last_alloc = abase;
+                    if (abase & 0xFFFF) == 0
+                        && (has_pe_header(abase)
+                            || mbi.Type == MEM_IMAGE
+                            || mbi.RegionSize >= 16 * 1024 * 1024)
+                        && code_ready(abase)
+                    {
+                        return Some(abase);
+                    }
                 }
             }
             let next = rbase.saturating_add(mbi.RegionSize);
@@ -1531,19 +1609,133 @@ pub mod win {
         done != 0
     }
 
+    /// Modular Player Wardrobe fallback for NPCs whose `CModelInfo` rejects cross-archetype
+    /// `FURVERTS_KEY` `DRESS()` (matches M0 Mod Menu's 100%-coverage Crowd Fursuit fallback).
+    fn apply_wardrobe_fursuit_fallback(ped: u64, suit: SuitChoice, raw_mp: u8) -> bool {
+        if ped < 0x1_0000 || !is_main_thread() {
+            return false;
+        }
+        let (body_h, head_h, feet_h) = match suit {
+            SuitChoice::Lioness => (0xfb1e_baceu32, 0xf253_ef95u32, 0x7c92_e429u32),
+            SuitChoice::Chase => (0xf8d3_6144u32, 0xc698_79c5u32, 0x37d1_4207u32),
+        };
+        let gloves_h = 0xb993_6c3bu32;
+        let lookup: extern "system" fn(u8, u32) -> u64 =
+            unsafe { std::mem::transmute(at(METAPED_LOOKUP_ITEM)) };
+        let catalog_mp = if raw_mp <= 1 && lookup(raw_mp, body_h) > 0x1_0000 {
+            raw_mp
+        } else if lookup(0, body_h) > 0x1_0000 {
+            0
+        } else if lookup(1, body_h) > 0x1_0000 {
+            1
+        } else {
+            return false;
+        };
+
+        let build_h: extern "system" fn(*mut [u8; 12], u32, u8, u32) -> *mut [u8; 12] =
+            unsafe { std::mem::transmute(at(BUILD_METAPED_ITEM_HANDLE_12B)) };
+        let validate: extern "system" fn(u8, u32, u32) -> u8 =
+            unsafe { std::mem::transmute(at(METAPED_VALIDATE_ITEM_VAR)) };
+        let get_comp: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute(at(GET_PED_METAPED_COMP)) };
+        let set_lod: extern "system" fn(u32, u64, *mut [u8; 12]) =
+            unsafe { std::mem::transmute(at(METAPED_SET_HANDLE_LOD_MASK)) };
+        let apply_direct: extern "system" fn(
+            u64,
+            *const [u8; 12],
+            u8,
+            *const u8,
+            *const [u8; 32],
+            *const [u8; 32],
+        ) -> u8 = unsafe { std::mem::transmute(at(DRESS)) };
+
+        let mut comp_and_lod: Option<(u32, u64)> = None;
+        if let Some(ent_id) = mem_u32(ped as usize + PED_ENTITY_ID_OFF).filter(|&id| id != 0) {
+            let comp = get_comp(ent_id);
+            if comp > 0x1_0000
+                && let (Some(lod_cnt), Some(lod_arr)) = (
+                    mem_u32(comp as usize + 0x154),
+                    mem_u64(comp as usize + 0x300),
+                )
+                && lod_arr > 0x1_0000
+            {
+                comp_and_lod = Some((lod_cnt, lod_arr));
+            }
+        }
+
+        #[repr(C, align(32))]
+        struct Zero32([u8; 32]);
+        let zero32 = Zero32([0u8; 32]);
+
+        let mut applied_any = false;
+        for item_hash in [body_h, head_h, gloves_h, feet_h] {
+            if lookup(catalog_mp, item_hash) <= 0x1_0000 {
+                continue;
+            }
+            let var_hash = if validate(catalog_mp, item_hash, 0) != 0 {
+                0
+            } else if validate(catalog_mp, item_hash, METAPED_DEFAULT_VAR_HASH) != 0 {
+                METAPED_DEFAULT_VAR_HASH
+            } else {
+                continue;
+            };
+            let mut h12 = [0u8; 12];
+            let _ = build_h(&mut h12, item_hash, catalog_mp, var_hash);
+            if u32::from_le_bytes([h12[0], h12[1], h12[2], h12[3]]) == 0 {
+                continue;
+            }
+            if let Some((lod_cnt, lod_arr)) = comp_and_lod {
+                set_lod(lod_cnt, lod_arr, &mut h12);
+            }
+            if h12[0x0a] == 0 {
+                h12[0x0a] = 0x03;
+            }
+            if apply_direct(
+                ped,
+                &h12,
+                1,
+                std::ptr::null(),
+                &zero32.0,
+                &zero32.0,
+            ) != 0
+            {
+                applied_any = true;
+            }
+        }
+        if applied_any {
+            #[repr(C)]
+            struct CatSlice16 {
+                ptr: *const u32,
+                count: u32,
+                _pad: u32,
+            }
+            let slice = CatSlice16 {
+                ptr: STRIP_CLOTHES_CATS.as_ptr(),
+                count: STRIP_CLOTHES_CATS.len() as u32,
+                _pad: 0,
+            };
+            let remove_cats: extern "system" fn(u64, *const CatSlice16, *mut u8, u8) =
+                unsafe { std::mem::transmute(at(REMOVE_CATEGORIES)) };
+            IN_OWN_STRIP.store(true, Release);
+            remove_cats(ped, &slice, std::ptr::null_mut(), 0x1d);
+            IN_OWN_STRIP.store(false, Release);
+        }
+        applied_any
+    }
+
     #[inline]
     fn ped_cache_key(ped: u64, ent_id: u32, model_h64: u64) -> u64 {
         (u64::from(ent_id) << 32) ^ ((ped >> 4) & 0xFFFF_FFFF) ^ model_h64.rotate_left(17)
     }
 
-    /// Catch-up sweep for any ped that spawned during the first loading frames before
-    /// `FURVERTS_KEY` finished streaming (or bypassed `BUILD_PED`).
+    /// Catch-up sweep for `LOCAL_PLAYER` + nearby `PED_POOL` human MetaPeds (`DRESS` with modular
+    /// wardrobe fallback so every NPC across bars, clubs, beaches, and missions gets a fursuit).
     fn sweep_live_peds(max_dress: usize) {
         if !is_main_thread() {
             return;
         }
         let mut dressed = 0usize;
-        let try_ped = |ped: u64, force_player: bool| -> bool {
+        let try_ped = |ped: u64, is_player: bool| -> bool {
             if ped < 0x1_0000 {
                 return false;
             }
@@ -1558,12 +1750,13 @@ pub mod win {
                 return false;
             };
             let key = ped_cache_key(ped, ent_id, model_h64);
-            if let Ok(seen) = swept_peds().try_lock()
+            if !is_player
+                && let Ok(seen) = swept_peds().try_lock()
                 && seen.contains(&key)
             {
                 return false;
             }
-            if !force_player {
+            if !is_player {
                 let is_dead: IsPedDead = unsafe { std::mem::transmute(at(IS_PED_DEAD)) };
                 if unsafe { is_dead(ent_id) } != 0 {
                     return false;
@@ -1572,7 +1765,18 @@ pub mod win {
             let Some(suit) = resolve_suit_for_live_ped(ped, model_h64) else {
                 return false;
             };
-            if dress_live_ped_now(ped, suit) {
+            let dress_ok = dress_live_ped_now(ped, suit);
+            if dress_ok {
+                note_dress_ok_model(model_h64);
+            }
+            let ok = dress_ok || {
+                let raw_mp = get_metaped_type_main(model_h64);
+                apply_wardrobe_fursuit_fallback(ped, suit, raw_mp)
+            };
+            if ok {
+                if is_player {
+                    LAST_DRESSED_PLAYER_PED.store(ped, Release);
+                }
                 if let Ok(mut seen) = swept_peds().try_lock() {
                     if seen.len() >= 1024 {
                         seen.clear();
@@ -1585,7 +1789,9 @@ pub mod win {
             false
         };
 
-        if let Some(player) = mem_u64(at(LOCAL_PLAYER)).filter(|&p| p >= 0x1_0000) {
+        if let Some(player) = mem_u64(at(LOCAL_PLAYER)).filter(|&p| p >= 0x1_0000)
+            && LAST_DRESSED_PLAYER_PED.load(Acquire) != player
+        {
             let _ = try_ped(player, true);
         }
 
@@ -1652,6 +1858,12 @@ pub mod win {
         let Some(model_h64) = mem_u64(rec as usize + 0x60).filter(|&h| h != 0) else {
             return;
         };
+        // Only intercept `APPLY_OUTFIT` with `FURVERTS_KEY` on Lucia, Jason, or models proven
+        // compatible with `FURVERTS_KEY` `DRESS`; incompatible NPC models are handled via the
+        // modular wardrobe fallback so no ped ever renders headless/invisible!
+        if !is_dress_ok_model(model_h64) {
+            return;
+        }
         let Some(suit) = resolve_suit_for_live_ped(regs.rcx, model_h64) else {
             return;
         };
@@ -1697,6 +1909,11 @@ pub mod win {
         let Some(model_h64) = mem_u64(rec + 0x60).filter(|&h| h != 0) else {
             return;
         };
+        // Only swap pre-render inside `BUILD_PED` for Lucia, Jason, and verified `DRESS`-compatible
+        // models so NPCs whose `CModelInfo` rejects `FURVERTS_KEY` never build half-invisible.
+        if !is_dress_ok_model(model_h64) {
+            return;
+        }
         let Some(suit) = resolve_suit_for_build(model_h64, rec) else {
             return;
         };
@@ -1730,6 +1947,12 @@ pub mod win {
         let Some(model_h64) = mem_u64(rec as usize + 0x60).filter(|&h| h != 0) else {
             return;
         };
+        // Only intercept `APPLY_OUTFIT` with `FURVERTS_KEY` on Lucia, Jason, or models proven
+        // compatible with `FURVERTS_KEY` `DRESS`; incompatible NPC models are handled via the
+        // modular wardrobe fallback so no ped ever renders headless/invisible!
+        if !is_dress_ok_model(model_h64) {
+            return;
+        }
         let Some(suit) = resolve_suit_for_live_ped(regs.rcx, model_h64) else {
             return;
         };
@@ -1771,6 +1994,7 @@ pub mod win {
 
         MODEL_MAP_SEEDED.store(false, Release);
         INITIAL_SWEEP_DONE.store(false, Release);
+        LAST_DRESSED_PLAYER_PED.store(0, Release);
         if let Ok(mut map) = model_class_map().try_write() {
             map.clear();
         }
@@ -1818,9 +2042,9 @@ pub mod win {
             seed_model_class_map_once();
             if !INITIAL_SWEEP_DONE.swap(true, AcqRel) {
                 sweep_live_peds(64);
-            } else if t % 30 == 0 {
-                // Lightweight periodic catch-up for any exotic script/cutscene ped that bypassed BUILD_PED.
-                sweep_live_peds(12);
+            } else if t % 4 == 1 {
+                // Smooth low-overhead catch-up for newly spawned nearby NPCs & player switches.
+                sweep_live_peds(14);
             }
         }
         IN_TICK.store(false, Relaxed);
@@ -1842,7 +2066,7 @@ pub mod win {
     unsafe extern "C" fn remove_categories_entered(regs: *mut Regs) {
         let regs = unsafe { &mut *regs };
         regs.rax = 0;
-        if regs.rdx < 0x1_0000 || !ped_has_metaped(regs.rcx) {
+        if IN_OWN_STRIP.load(Acquire) || regs.rdx < 0x1_0000 || !ped_has_metaped(regs.rcx) {
             return;
         }
         let Some(ptr) = mem_u64(regs.rdx as usize).filter(|&p| p >= 0x1_0000) else {
@@ -1972,7 +2196,7 @@ pub mod win {
     /// Background bootstrap loop spawned from `DllMain`: attaches automatically to ANY GTA VI
     /// 1.0.2.1 port (VODKA, LarpCity, forks) and chains cleanly onto ANY existing mods.
     pub fn run_bootstrap_thread() {
-        log_line("GTA VI Kids & Halal Edition (Under-18 Modest Fursuit Mode) v1.1.0 bootstrap started");
+        log_line("GTA VI Kids & Halal Edition (Under-18 Modest Fursuit Mode) v1.1.1 bootstrap started");
         for attempt in 0..600u32 {
             if let Some(base) = find_title_base() {
                 match install_hooks(base) {

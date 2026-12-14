@@ -34,10 +34,10 @@ Automatically replaces **Lucia, Jason, every human NPC (beaches, bars, clubs, st
 ## Installation (Works on Every Port)
 
 1. Download **`GTA6KidsEdition.dll`** from the [Latest Release](https://github.com/AntiDajjal/gta6-kids-edition/releases/latest).
-2. Drop **`GTA6KidsEdition.dll`** into your port's `mods\` folder:
-   - **VODKA:** `Vodka\mods\GTA6KidsEdition.dll`
+2. Drop **`GTA6KidsEdition.dll`** into the **`mods\` folder directly beside `vodka.exe` or `larp.exe`** (NOT the root `GTA VI\mods\` Lua script folder!):
+   - **VODKA:** `Vodka\mods\GTA6KidsEdition.dll` *(in VODKA Launcher, click **Mods -> Open folder** to open this exact directory)*
    - **LarpCity:** `Larp\mods\GTA6KidsEdition.dll`
-   - **Any other GTA VI 1.0.2.1 port:** `<PortFolder>\mods\GTA6KidsEdition.dll`
+   - **Any other GTA VI 1.0.2.1 port:** `<PortExeFolder>\mods\GTA6KidsEdition.dll`
 3. Launch the game normally (with or without M0 Mod Menu, OptiScaler, ReShade, trainers, etc.) — Kids & Halal Edition activates automatically from frame 0!
 
 ---
