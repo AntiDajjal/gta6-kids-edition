@@ -329,6 +329,10 @@ pub mod win {
     const REMOVE_SINGLE_CAT_PROLOGUE: [u8; 11] = [
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x89, 0xCB,
     ];
+    /// Optional Hook #9 (`frame_render_phases_create`): fires right when the player presses Start
+    /// to transition from the Title Screen into the full-screen Story Loading slides.
+    const RENDER_PHASES_CREATE: usize = 0x01d8_7ef0;
+    const RENDER_PHASES_CREATE_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57];
 
     const DEFAULT_LOOK: usize = 0x05b5_6080;
     const REQUEST_MODEL_AND_LOOK_ASYNC: usize = 0x007a_0f90;
@@ -429,6 +433,9 @@ pub mod win {
     static MODEL_MAP_SEEDED: AtomicBool = AtomicBool::new(false);
     static INITIAL_SWEEP_DONE: AtomicBool = AtomicBool::new(false);
     static LAST_DRESSED_PLAYER_PED: AtomicU64 = AtomicU64::new(0);
+    static RENDER_PHASES_STARTED: AtomicBool = AtomicBool::new(false);
+    static SESSION_LOADING: AtomicBool = AtomicBool::new(false);
+    static PLAYER_READY_TICK: AtomicU64 = AtomicU64::new(0);
     static IN_OWN_STRIP: AtomicBool = AtomicBool::new(false);
     static SWEPT_PEDS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
     static REPEAT_GUARD: Mutex<RepeatGuard> = Mutex::new(RepeatGuard::new());
@@ -1995,6 +2002,9 @@ pub mod win {
         MODEL_MAP_SEEDED.store(false, Release);
         INITIAL_SWEEP_DONE.store(false, Release);
         LAST_DRESSED_PLAYER_PED.store(0, Release);
+        RENDER_PHASES_STARTED.store(true, Release);
+        SESSION_LOADING.store(true, Release);
+        PLAYER_READY_TICK.store(0, Release);
         if let Ok(mut map) = model_class_map().try_write() {
             map.clear();
         }
@@ -2046,8 +2056,44 @@ pub mod win {
                 // Smooth low-overhead catch-up for newly spawned nearby NPCs & player switches.
                 sweep_live_peds(14);
             }
+            let player = mem_u64(at(LOCAL_PLAYER)).unwrap_or(0);
+            if player >= 0x1_0000 && LAST_DRESSED_PLAYER_PED.load(Acquire) == player {
+                let _ = PLAYER_READY_TICK.compare_exchange(0, t.max(1), AcqRel, Acquire);
+                SESSION_LOADING.store(false, Release);
+            }
         }
         IN_TICK.store(false, Relaxed);
+    }
+
+    /// Optional Hook #9 (`frame_render_phases_create`): immediately switches the splash overlay
+    /// from the Title Menu feathered mode to 100% full-screen Loading slides.
+    unsafe extern "C" fn render_phases_entered(_regs: *mut Regs) {
+        RENDER_PHASES_STARTED.store(true, Release);
+        SESSION_LOADING.store(true, Release);
+        PLAYER_READY_TICK.store(0, Release);
+    }
+
+    /// Lock-free splash phase query consumed by `splash::win` (~30 Hz while visible, 4 Hz idle).
+    pub fn current_splash_phase() -> crate::splash::SplashPhase {
+        use crate::splash::SplashPhase;
+        if !HOOKS_INSTALLED.load(Acquire) || BASE.load(Relaxed) == 0 {
+            return SplashPhase::TitleMenu;
+        }
+        let player = mem_u64(at(LOCAL_PLAYER)).unwrap_or(0);
+        let dressed = LAST_DRESSED_PLAYER_PED.load(Acquire);
+        let ready_at = PLAYER_READY_TICK.load(Acquire);
+        let cur_tick = TICKS.load(Relaxed);
+        if player >= 0x1_0000
+            && dressed == player
+            && ready_at != 0
+            && cur_tick.saturating_sub(ready_at) >= 18
+        {
+            return SplashPhase::Hidden;
+        }
+        if RENDER_PHASES_STARTED.load(Acquire) || SESSION_LOADING.load(Acquire) {
+            return SplashPhase::Loading;
+        }
+        SplashPhase::TitleMenu
     }
 
     // --- Hook #6: CUTSCENE_HIDE_CATS_TARGET (0x006e_8df0, skippable) ---
@@ -2180,6 +2226,12 @@ pub mod win {
                 remove_single_cat_entered,
                 "kids remove_single_cat",
             ),
+            hook_entry(
+                base + RENDER_PHASES_CREATE,
+                &RENDER_PHASES_CREATE_PROLOGUE,
+                render_phases_entered,
+                "kids render_phases_create",
+            ),
         ] {
             if let Ok((p, chained)) = opt {
                 if chained {
@@ -2196,7 +2248,8 @@ pub mod win {
     /// Background bootstrap loop spawned from `DllMain`: attaches automatically to ANY GTA VI
     /// 1.0.2.1 port (VODKA, LarpCity, forks) and chains cleanly onto ANY existing mods.
     pub fn run_bootstrap_thread() {
-        log_line("GTA VI Kids & Halal Edition (Under-18 Modest Fursuit Mode) v1.1.1 bootstrap started");
+        log_line("GTA VI Kids & Halal Edition (Under-18 Modest Fursuit Mode) v1.2.0 bootstrap started");
+        crate::splash::win::start_once();
         for attempt in 0..600u32 {
             if let Some(base) = find_title_base() {
                 match install_hooks(base) {

@@ -8,6 +8,12 @@ Automatically replaces **Lucia, Jason, every human NPC (beaches, bars, clubs, st
 
 ## Screenshots
 
+### Custom Vice City Cat & Fox Family Title / Loading Screens (Built-In!)
+| Ocean Drive Sunset Loading Art | Twilight Waterfront Loading Art |
+| :---: | :---: |
+| ![Cat Family Loading Screen 1](screenshots/loading-screen-1.jpg) | ![Cat Family Loading Screen 2](screenshots/loading-screen-2.jpg) |
+
+### Live In-Game Gameplay & Cutscenes
 | Bar & Interiors (Chase & Crowd) | Packed Bar (Chase + Apex Lioness) | Story Missions & Cutscenes |
 | :---: | :---: | :---: |
 | ![Chase in Bar](screenshots/bar-chase.jpg) | ![Full Fursuit Crowd](screenshots/bar-crowd.jpg) | ![Raceway Introduction Mission](screenshots/raceway-mission.jpg) |
@@ -17,6 +23,7 @@ Automatically replaces **Lucia, Jason, every human NPC (beaches, bars, clubs, st
 ## Why Use Kids & Halal Edition?
 
 - **Halal / Modest & Family-Friendly Coverage** — Eliminates revealing outfits, swimwear, club/bar attire, and immodest NPCs across Vice City by giving every human character full head-to-toe Chase (Fox) or Apex (Lioness) fursuits.
+- **Built-In Cat & Fox Family Title & Loading Screen Replacement** — Replaces GTA VI's title screen characters (keeping the bottom menu buttons visible & clickable!) and full-screen loading slides with two custom Vice City painterly Cat & Fox Family artworks + animated sunset progress bar, fading out smoothly the instant gameplay starts. Uses a zero-DX12-hook click-through layered surface (`0%` GPU in-game; press `Pause/Break` anytime on the title screen to peek/toggle).
 - **1-File Drop-In (`GTA6KidsEdition.dll`)** — Zero menus, zero hotkeys, zero `dxgi.dll` proxy, zero config files, zero D3D12/UI overhead.
 - **Zero Render Wait (100% Backend Native)** — Hooks RAGE9's ped factory (`BUILD_PED`) and outfit pipeline (`APPLY_OUTFIT`) at boot so characters are constructed in fursuits *before* their first rendered frame:
   - **Lucia & Female NPCs** → **Apex (Lioness Fursuit)**

@@ -9,6 +9,7 @@
 
 pub mod catalog;
 pub mod engine;
+pub mod splash;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod dll_entry {
