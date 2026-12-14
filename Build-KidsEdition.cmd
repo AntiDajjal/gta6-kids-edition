@@ -14,7 +14,7 @@ if defined VCVARS (
 )
 cd /d "%ROOT%"
 echo ============================================================================
-echo  GTA VI Kids ^& Halal Edition (Under-18 Fursuit Mode) v1.2.0 - Build ^& Test
+echo  GTA VI Kids ^& Halal Edition (Under-18 Fursuit Mode) v1.2.1 - Build ^& Test
 echo ============================================================================
 cargo test -- --nocapture
 if errorlevel 1 exit /b 1

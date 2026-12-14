@@ -96,11 +96,12 @@ pub mod win {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        IsWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SW_HIDE,
-        SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        GW_HWNDPREV, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow,
+        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow,
+        IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+        TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     static SLIDE_1_JPG: &[u8] = include_bytes!("../assets/loading_1.jpg");
@@ -637,6 +638,7 @@ pub mod win {
         let mut splash_hwnd: HWND = std::ptr::null_mut();
         let mut surface: Option<DibSurface> = None;
         let mut shown = false;
+        let mut was_topmost = false;
         let mut cur_alpha: f32 = 0.0;
         let mut user_hidden = false;
         let mut prev_pause_down = false;
@@ -674,7 +676,7 @@ pub mod win {
                             0,
                             1,
                             1,
-                            owner_hwnd,
+                            std::ptr::null_mut(),
                             std::ptr::null_mut(),
                             hinst,
                             std::ptr::null(),
@@ -709,10 +711,13 @@ pub mod win {
             }
 
             let fg = unsafe { GetForegroundWindow() };
-            let game_active = unsafe { IsWindowVisible(owner_hwnd) != 0 && IsIconic(owner_hwnd) == 0 }
-                && (fg == owner_hwnd || fg == splash_hwnd);
+            let game_visible =
+                unsafe { IsWindowVisible(owner_hwnd) != 0 && IsIconic(owner_hwnd) == 0 };
+            let game_focused = fg == owner_hwnd || fg == splash_hwnd;
 
-            let want_visible = !user_hidden && game_active && phase != SplashPhase::Hidden;
+            // Stay visible whenever the game window is unminimized (both fullscreen AND windowed
+            // mode, even when the game sits visibly behind a launcher/browser while loading!).
+            let want_visible = !user_hidden && game_visible && phase != SplashPhase::Hidden;
             let target_alpha = if want_visible { 255.0 } else { 0.0 };
 
             // Smooth alpha fade-in (220 ms) and fade-out (350 ms).
@@ -724,6 +729,20 @@ pub mod win {
 
             if cur_alpha < 1.0 {
                 if shown && !splash_hwnd.is_null() {
+                    if was_topmost {
+                        unsafe {
+                            SetWindowPos(
+                                splash_hwnd,
+                                HWND_NOTOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                            );
+                        }
+                        was_topmost = false;
+                    }
                     unsafe { ShowWindow(splash_hwnd, SW_HIDE) };
                     shown = false;
                 }
@@ -805,6 +824,57 @@ pub mod win {
             if !shown {
                 unsafe { ShowWindow(splash_hwnd, SW_SHOWNOACTIVATE) };
                 shown = true;
+            }
+            // Enforce strict Z-order in BOTH windowed and borderless fullscreen modes:
+            // - When the game window has focus, place `splash_hwnd` at `HWND_TOPMOST` so a
+            //   windowed/borderless DXGI swapchain can never rise above our cross-thread overlay.
+            // - When another app (browser/launcher) has focus in windowed mode, demote out of
+            //   `TOPMOST` and sandwich `splash_hwnd` directly above `owner_hwnd` (and strictly
+            //   below whatever window sits above `owner_hwnd`) so we cover the game without ever
+            //   floating over other apps!
+            unsafe {
+                if game_focused {
+                    SetWindowPos(
+                        splash_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    was_topmost = true;
+                } else {
+                    if was_topmost {
+                        SetWindowPos(
+                            splash_hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                        was_topmost = false;
+                    }
+                    let above_owner = GetWindow(owner_hwnd, GW_HWNDPREV);
+                    if above_owner != splash_hwnd {
+                        let insert_after = if above_owner.is_null() {
+                            HWND_TOP
+                        } else {
+                            above_owner
+                        };
+                        SetWindowPos(
+                            splash_hwnd,
+                            insert_after,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                    }
+                }
             }
             // ~30 FPS animation while splash is visible.
             std::thread::sleep(Duration::from_millis(33));

@@ -2248,7 +2248,7 @@ pub mod win {
     /// Background bootstrap loop spawned from `DllMain`: attaches automatically to ANY GTA VI
     /// 1.0.2.1 port (VODKA, LarpCity, forks) and chains cleanly onto ANY existing mods.
     pub fn run_bootstrap_thread() {
-        log_line("GTA VI Kids & Halal Edition (Under-18 Modest Fursuit Mode) v1.2.0 bootstrap started");
+        log_line("GTA VI Kids & Halal Edition (Under-18 Modest Fursuit Mode) v1.2.1 bootstrap started");
         crate::splash::win::start_once();
         for attempt in 0..600u32 {
             if let Some(base) = find_title_base() {
